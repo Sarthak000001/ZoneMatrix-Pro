@@ -107,7 +107,15 @@ class FinancialChart {
     this.showHighLowMarkers = true;
     this.showGrid = true;
     this.showCandleSpotlight = true;
-    this.showTooltip = true;
+    const savedTooltipPref = typeof localStorage !== 'undefined' ? localStorage.getItem('zm_show_tooltip') : null;
+    this.showTooltip = savedTooltipPref === '0' ? false : true;
+    this.tooltipCloseRect = null;
+    this.symbol = options.symbol || 'DEFAULT';
+
+    if (window.ChartDrawingManager) {
+      this.drawingManager = new window.ChartDrawingManager(this);
+      if (this.symbol) this.drawingManager.setSymbol(this.symbol);
+    }
 
     this._listeners = [];
     this.initEvents();
@@ -339,7 +347,14 @@ class FinancialChart {
     this.requestRender();
   }
 
-  setData(candles, zones = []) {
+  setSymbol(symbol) {
+    if (!symbol) return;
+    this.symbol = symbol;
+    if (this.drawingManager) this.drawingManager.setSymbol(symbol);
+  }
+
+  setData(candles, zones = [], symbol = null) {
+    if (symbol) this.setSymbol(symbol);
     this.candles = candles || [];
     this.zones = zones || [];
     this.calculateIndicators();
@@ -411,6 +426,9 @@ class FinancialChart {
 
   toggleTooltip() {
     this.showTooltip = !this.showTooltip;
+    const btn = document.getElementById('btn-toggle-tooltip');
+    if (btn) btn.classList.toggle('active', this.showTooltip);
+    try { localStorage.setItem('zm_show_tooltip', this.showTooltip ? '1' : '0'); } catch (e) {}
     this.requestRender();
     return this.showTooltip;
   }
@@ -533,6 +551,19 @@ class FinancialChart {
       const x = e.clientX - rect.left;
       const y = e.clientY - rect.top;
       const plotWidth = this.width - this.rightMargin;
+      const plotBottom = this.height - this.bottomMargin;
+
+      if (this.showTooltip && this.tooltipCloseRect) {
+        const { x: cx, y: cy, w: cw, h: ch } = this.tooltipCloseRect;
+        if (x >= cx && x <= cx + cw && y >= cy && y <= cy + ch) {
+          this.toggleTooltip();
+          return;
+        }
+      }
+
+      if (this.drawingManager && this.drawingManager.onMouseDown(e, x, y, plotWidth, plotBottom)) {
+        return;
+      }
 
       if (x >= plotWidth && y >= this.height - this.bottomMargin) {
         this.resetPriceScale();
@@ -565,6 +596,13 @@ class FinancialChart {
       const x = e.clientX - rect.left;
       const y = e.clientY - rect.top;
       const plotWidth = this.width - this.rightMargin;
+      const plotBottom = this.height - this.bottomMargin;
+
+      if (this.drawingManager && this.drawingManager.onMouseMove(e, x, y, plotWidth, plotBottom)) {
+        this.hoverPoint = { x, y };
+        this.requestRender();
+        return;
+      }
 
       if (x >= plotWidth && y >= this.height - this.bottomMargin) this.canvas.style.cursor = 'pointer';
       else if (x >= plotWidth) this.canvas.style.cursor = 'ns-resize';
@@ -583,6 +621,13 @@ class FinancialChart {
     });
 
     this._on(window, 'mousemove', (e) => {
+      if (this.drawingManager && (this.drawingManager.isDraggingHandle || this.drawingManager.isDraggingShape)) {
+        const rect = this.canvas.getBoundingClientRect();
+        const x = e.clientX - rect.left;
+        const y = e.clientY - rect.top;
+        this.drawingManager.onMouseMove(e, x, y, this.width - this.rightMargin, this.height - this.bottomMargin);
+        return;
+      }
       if (this.isDraggingPriceScale) {
         const dy = e.clientY - this.dragStartY;
         this.autoPriceScale = false;
@@ -615,7 +660,8 @@ class FinancialChart {
       }
     });
 
-    this._on(window, 'mouseup', () => {
+    this._on(window, 'mouseup', (e) => {
+      if (this.drawingManager) this.drawingManager.onMouseUp(e);
       this.isDragging = false;
       this.isDraggingPriceScale = false;
       this.isDraggingTimeScale = false;
@@ -646,6 +692,10 @@ class FinancialChart {
 
     // Keyboard: step through candles & zoom
     this._on(this.canvas, 'keydown', (e) => {
+      if (this.drawingManager && this.drawingManager.onKeyDown(e)) {
+        e.preventDefault();
+        return;
+      }
       if (!this.candles.length || !this.view) return;
       const { startIndex, count, slot } = this.view;
       let handled = true;
@@ -1088,6 +1138,11 @@ class FinancialChart {
       }
     }
 
+    // Chart Drawings (Zerodha / TradingView style trendlines, rays, channels, fib)
+    if (this.drawingManager) {
+      this.drawingManager.render(ctx, plotWidth, plotBottom);
+    }
+
     // Crosshair axis pills
     if (this.hoverPoint && this.hoverPoint.x >= 0 && this.hoverPoint.x <= plotWidth && this.hoverPoint.y <= plotBottom && hoveredIdx >= 0) {
       this.drawCrosshairPills(ctx, plotWidth, h, visibleCandles[hoveredIdx], intraday);
@@ -1377,6 +1432,19 @@ class FinancialChart {
     ctx.font = 'bold 11px Inter, sans-serif';
     ctx.fillStyle = opt.tooltipText;
     ctx.fillText(head, bx + padX, by + padY + 11);
+
+    // Close button (×) on top-right of the rectangle info box
+    const closeX = bx + boxW - 18, closeY = by + 6, closeSize = 9;
+    this.tooltipCloseRect = { x: closeX - 5, y: closeY - 5, w: closeSize + 10, h: closeSize + 10 };
+    ctx.strokeStyle = opt.tooltipMuted || '#94a3b8';
+    ctx.lineWidth = 1.3;
+    ctx.beginPath();
+    ctx.moveTo(closeX, closeY);
+    ctx.lineTo(closeX + closeSize, closeY + closeSize);
+    ctx.moveTo(closeX + closeSize, closeY);
+    ctx.lineTo(closeX, closeY + closeSize);
+    ctx.stroke();
+
     ctx.strokeStyle = opt.tooltipBorder;
     ctx.beginPath();
     ctx.moveTo(bx + padX, by + padY + headH - 2.5);

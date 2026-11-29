@@ -1294,7 +1294,7 @@ let currentPort = Number(PORT);
 
 function startListening(port) {
   server.removeAllListeners('listening');
-  server.listen(port, () => {
+  server.listen(port, '0.0.0.0', () => {
     console.log(`ZoneMatrix Pro Server running at http://localhost:${port}`);
     const equities = (instrumentsData.instruments || [])
       .filter(inst => inst.instrumentType === 'EQ' && inst.segment === 'NSE_EQ')

@@ -411,6 +411,19 @@
       });
     }
 
+    const btnToggleTooltip = document.getElementById('btn-toggle-tooltip');
+    if (btnToggleTooltip) {
+      const savedTooltipPref = typeof localStorage !== 'undefined' ? localStorage.getItem('zm_show_tooltip') : null;
+      if (savedTooltipPref === '0') {
+        btnToggleTooltip.classList.remove('active');
+      }
+      btnToggleTooltip.addEventListener('click', () => {
+        if (!state.chart) return;
+        const active = state.chart.toggleTooltip();
+        btnToggleTooltip.classList.toggle('active', active);
+      });
+    }
+
     // Zone Distance Report Filters (Instant reactivity)
     [
       'zones-filter-detector', 'zones-filter-timeframe', 'zones-filter-side', 
@@ -676,6 +689,10 @@
       state.chart.setTheme(activeTheme);
     } else {
       state.chart.setTimeframe(requestedTf);
+    }
+
+    if (state.chart) {
+      state.chart.setSymbol(requestedSymbol);
     }
 
     if (options.live) state.chart.applyLiveUpdate(state.candles, visibleZones);
