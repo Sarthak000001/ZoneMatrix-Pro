@@ -106,6 +106,20 @@ This repository adheres to standard security practices for public open-source re
 
 ---
 
+## 📘 Zone Rulebook
+
+ZoneMatrix Pro includes a selectable **Rulebook** detector mode (`public/js/zone-rules.js`, shared by both browser and Node.js server) implementing a structured institutional supply/demand rulebook:
+
+- **Candle Classification & Patterns**: Classifies candles into *Exciting* (`Normal` / `Strong`) and *Base* candles, promotes gap-base legouts, and detects **DBR**, **RBR**, **RBD**, and **DBD** zones.
+- **Zone Marking & Stop Loss**: Marks proximal (base body) and distal (base wick) lines, plus exceptional legin/legout stop-loss bounds and base-less zones on Monthly/Weekly/Daily timeframes.
+- **14-Point Trade Score**: Evaluates Freshness (3), Strength (2), Time at Base (2), Sector Analysis (2), EMA 20 (1), MA Crossover/Travelling (1), Gaps (1), Candlestick Confirmation (1), and Daily RSI/Stochastic (1).
+- **Entry Types & Risk Management**: Recommends Entry Type 1 (`>= 7`), Entry Type 2/3 (`5–6` with 4–5 base candles), Confirmation, or Level-over-Level traps, with position sizing (`1%` / `1.5%` / `2%` risk) and 1:3 R:R targets.
+- **Top-Down MTF & Location on Curve**: Maps `HIT`, `DIT`, `WIT`, and `MIT` HTF/ITF/LTF stacks and places CMP on the 3-part demand-to-supply curve (`Low`, `Equilibrium`, `High`).
+
+Read the full specification and configurable defaults in [`docs/17_ZONE_RULEBOOK.md`](docs/17_ZONE_RULEBOOK.md).
+
+---
+
 ## 📂 Project Structure
 
 ```text

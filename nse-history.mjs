@@ -55,8 +55,10 @@ function readJson(file) {
   }
 }
 
-function readStored(symbol) {
-  return readJson(cachePath(symbol)) || readJson(path.join(DATA_DIR, `candles-${symbol}-1d.json`));
+export function readStored(symbol) {
+  const s = safeSymbol(symbol);
+  if (!s) return null;
+  return readJson(cachePath(s)) || readJson(path.join(DATA_DIR, `candles-${s}-1d.json`));
 }
 
 function isFresh(payload) {

@@ -83,6 +83,7 @@ class FinancialChart {
     this.hoverPoint = null;
     this.lastHoveredIndex = -1;
     this.selectedZone = null;
+    this.highlightedZone = null;
     this.onZoneSelect = options.onZoneSelect || null;
     this.hasFitted = false;
     this.renderRequested = false;
@@ -364,9 +365,21 @@ class FinancialChart {
     }
   }
 
+  _defaultRightPad() {
+    return -Math.max(4, Math.round(this.visibleCount * 0.12));
+  }
+
+  _minOffset() {
+    return -Math.max(8, Math.round(this.visibleCount * 0.75));
+  }
+
+  _maxOffset() {
+    return Math.max(0, this.candles.length - Math.max(4, Math.floor(this.visibleCount * 0.5)));
+  }
+
   // Refresh candles and zones without snapping the viewport back to fit.
   applyLiveUpdate(candles, zones = []) {
-    const followLive = (this.offsetIndex || 0) === 0;
+    const followLive = (this.offsetIndex || 0) <= 0;
     const prevVisible = this.visibleCount;
     const autoScale = this.autoPriceScale !== false;
     this.candles = candles || [];
@@ -381,8 +394,11 @@ class FinancialChart {
       return;
     }
     this.visibleCount = Math.max(4, Math.min(this.candles.length, prevVisible));
-    if (followLive) this.offsetIndex = 0;
-    else this.offsetIndex = Math.max(0, Math.min(Math.max(0, this.candles.length - this.visibleCount), this.offsetIndex || 0));
+    if (followLive) {
+      this.offsetIndex = Math.max(this._minOffset(), Math.min(0, this.offsetIndex || this._defaultRightPad()));
+    } else {
+      this.offsetIndex = Math.max(this._minOffset(), Math.min(this._maxOffset(), this.offsetIndex || 0));
+    }
     if (this.lastHoveredIndex < 0) {
       this.updateLegendWithCandle(this.candles[this.candles.length - 1]);
     }
@@ -392,6 +408,42 @@ class FinancialChart {
 
   setZones(zones) {
     this.zones = zones || [];
+    this.requestRender();
+  }
+
+  setHighlightedZone(hl) {
+    this.highlightedZone = hl || null;
+    if (hl && (hl.startTime || hl.formationTime)) {
+      this.scrollToTimestamp(hl.startTime || hl.formationTime);
+    } else {
+      this.requestRender();
+    }
+  }
+
+  scrollToTimestamp(rawT) {
+    if (!this.candles.length || rawT == null) return;
+    const norm = (t) => (t < 1e11 ? t * 1000 : t);
+    const targetMs = norm(Number(rawT));
+    if (!Number.isFinite(targetMs)) return;
+
+    let absIdx = -1;
+    for (let i = 0; i < this.candles.length; i++) {
+      if (norm(this.candles[i].time) >= targetMs) {
+        absIdx = i;
+        break;
+      }
+    }
+    if (absIdx < 0) return;
+
+    const total = this.candles.length;
+    const visibleEnd = total - this.offsetIndex;
+    const visibleStart = visibleEnd - this.visibleCount;
+    // If origin is to the left of visible range, pan left so origin has breathing room
+    if (absIdx < visibleStart + 2 || absIdx >= visibleEnd) {
+      const desiredStart = Math.max(0, absIdx - Math.floor(this.visibleCount * 0.25));
+      const desiredEnd = Math.min(total, desiredStart + this.visibleCount);
+      this.offsetIndex = Math.max(0, total - desiredEnd);
+    }
     this.requestRender();
   }
 
@@ -492,7 +544,7 @@ class FinancialChart {
     // Wider candles by default (~14px per slot) so every bar is easy to read
     const plotW = this.width - this.rightMargin;
     this.visibleCount = Math.max(4, Math.min(this.candles.length, Math.floor(plotW / 14)));
-    this.offsetIndex = 0;
+    this.offsetIndex = this._defaultRightPad();
     this.hasFitted = true;
     this.resetPriceScale();
     this.requestRender();
@@ -502,35 +554,48 @@ class FinancialChart {
     if (!this.candles.length) return;
     const plotWidth = this.width - this.rightMargin;
     const clampedMouseX = Math.max(0, Math.min(plotWidth, mouseX != null ? mouseX : plotWidth / 2));
-    const ratio = clampedMouseX / plotWidth;
-
-    const oldVisible = this.visibleCount;
-    const newVisible = Math.max(4, Math.min(this.candles.length, Math.round(oldVisible * factor)));
-    if (newVisible === oldVisible) {
-      // rounding can swallow small factors; nudge by one candle
-      if (factor < 1 && oldVisible > 4) return this.zoomAt(mouseX, (oldVisible - 1) / oldVisible);
-      if (factor > 1 && oldVisible < this.candles.length) return this.zoomAt(mouseX, (oldVisible + 1) / oldVisible);
-      return;
-    }
+    const ratio = plotWidth > 0 ? clampedMouseX / plotWidth : 0.5;
 
     const total = this.candles.length;
-    const oldEndIndex = total - this.offsetIndex;
-    const oldStartIndex = Math.max(0, oldEndIndex - oldVisible);
-    const anchorIndex = oldStartIndex + ratio * oldVisible;
-    const newStartIndex = Math.round(anchorIndex - ratio * newVisible);
-    const newEndIndex = newStartIndex + newVisible;
+    const oldVirtualEnd = total - this.offsetIndex;
+    const oldStartIndex = Math.max(0, oldVirtualEnd - this.visibleCount);
+    const oldSlotCount = Math.max(1, oldVirtualEnd - oldStartIndex);
+
+    const targetVisible = Math.round(this.visibleCount * factor);
+    let newVisible = Math.max(4, Math.min(total, targetVisible));
+    if (newVisible === this.visibleCount) {
+      if (factor < 1 && this.visibleCount > 4) newVisible = this.visibleCount - 1;
+      else if (factor > 1 && this.visibleCount < total) newVisible = this.visibleCount + 1;
+      else return;
+    }
+
+    const anchorIndex = oldStartIndex + ratio * oldSlotCount;
+    const newStartIndex = Math.max(0, Math.round(anchorIndex - ratio * newVisible));
+    const newVirtualEnd = newStartIndex + newVisible;
 
     this.visibleCount = newVisible;
-    this.offsetIndex = Math.max(0, Math.min(total - newVisible, total - newEndIndex));
+    this.offsetIndex = Math.max(this._minOffset(), Math.min(this._maxOffset(), total - newVirtualEnd));
     this.requestRender();
   }
 
-  zoomIn() { this.zoomAt((this.width - this.rightMargin) / 2, 0.75); }
-  zoomOut() { this.zoomAt((this.width - this.rightMargin) / 2, 1.33); }
+  _focusXForZoom() {
+    const plotWidth = this.width - this.rightMargin;
+    if (this.hoverPoint && this.hoverPoint.x >= 0 && this.hoverPoint.x <= plotWidth) {
+      return this.hoverPoint.x;
+    }
+    const targetZone = this.selectedZone || this.highlightedZone;
+    if (targetZone && this.view) {
+      const sx = this._zoneStartX(targetZone, plotWidth);
+      if (sx >= 0 && sx < plotWidth) return Math.min(plotWidth - 20, sx + Math.min(120, (plotWidth - sx) * 0.25));
+    }
+    return plotWidth / 2;
+  }
+
+  zoomIn() { this.zoomAt(this._focusXForZoom(), 0.75); }
+  zoomOut() { this.zoomAt(this._focusXForZoom(), 1.33); }
 
   panBy(candles) {
-    const maxOff = Math.max(0, this.candles.length - this.visibleCount);
-    this.offsetIndex = Math.max(0, Math.min(maxOff, this.offsetIndex + candles));
+    this.offsetIndex = Math.max(this._minOffset(), Math.min(this._maxOffset(), this.offsetIndex + candles));
     this.requestRender();
   }
 
@@ -648,8 +713,7 @@ class FinancialChart {
         const dy = e.clientY - this.dragStartY;
         const slot = this.view ? this.view.slot : (this.candleWidth + this.candleSpacing);
         const shiftCandles = Math.round(dx / (slot || 1));
-        const maxOff = Math.max(0, this.candles.length - this.visibleCount);
-        this.offsetIndex = Math.max(0, Math.min(maxOff, this.dragStartOffset + shiftCandles));
+        this.offsetIndex = Math.max(this._minOffset(), Math.min(this._maxOffset(), this.dragStartOffset + shiftCandles));
 
         if (!this.autoPriceScale) {
           const chartHeight = this.height - this.bottomMargin - this.topMargin;
@@ -717,8 +781,8 @@ class FinancialChart {
       switch (e.key) {
         case 'ArrowLeft': setHoverTo((cur < 0 ? this.candles.length - 1 - this.offsetIndex : cur) - 1); break;
         case 'ArrowRight': setHoverTo((cur < 0 ? this.candles.length - 1 - this.offsetIndex : cur) + 1); break;
-        case 'Home': this.offsetIndex = Math.max(0, this.candles.length - this.visibleCount); this.requestRender(); break;
-        case 'End': this.offsetIndex = 0; this.requestRender(); break;
+        case 'Home': this.offsetIndex = this._maxOffset(); this.requestRender(); break;
+        case 'End': this.offsetIndex = this._defaultRightPad(); this.requestRender(); break;
         case '+': case '=': this.zoomIn(); break;
         case '-': case '_': this.zoomOut(); break;
         case '0': this.resetPriceScale(); this.fitContent(); break;
@@ -750,15 +814,17 @@ class FinancialChart {
     this._on(this.canvas, 'touchmove', (e) => {
       if (touchMode === 'pinch' && e.touches.length === 2) {
         const d = Math.hypot(e.touches[0].clientX - e.touches[1].clientX, e.touches[0].clientY - e.touches[1].clientY);
+        const p0 = tpos(e.touches[0]);
+        const p1 = tpos(e.touches[1]);
+        const midX = (p0.x + p1.x) / 2;
         const target = Math.max(4, Math.min(this.candles.length, Math.round(pinchStartVisible * (pinchStartDist / (d || 1)))));
-        this.visibleCount = target;
-        this.offsetIndex = Math.max(0, Math.min(Math.max(0, this.candles.length - target), this.offsetIndex));
-        this.requestRender();
+        if (target !== this.visibleCount) {
+          this.zoomAt(midX, target / (this.visibleCount || 1));
+        }
       } else if (touchMode === 'pan' && e.touches.length === 1) {
         const slot = this.view ? this.view.slot : 10;
         const dx = e.touches[0].clientX - tStartX;
-        const maxOff = Math.max(0, this.candles.length - this.visibleCount);
-        this.offsetIndex = Math.max(0, Math.min(maxOff, tStartOffset + Math.round(dx / slot)));
+        this.offsetIndex = Math.max(this._minOffset(), Math.min(this._maxOffset(), tStartOffset + Math.round(dx / slot)));
         this.hoverPoint = tpos(e.touches[0]);
         this.requestRender();
       }
@@ -767,10 +833,35 @@ class FinancialChart {
     this._on(this.canvas, 'touchend', () => { touchMode = null; });
   }
 
+  _zoneStartX(z, plotWidth) {
+    if (!this.view || !this.candles.length) return 0;
+    const rawT = z.startTime ?? z.baseStartTime ?? z.legInTime ?? z.legOutTime;
+    if (rawT == null) return 0;
+    const norm = (t) => (t < 1e11 ? t * 1000 : t);
+    const targetMs = norm(Number(rawT));
+    if (!Number.isFinite(targetMs)) return 0;
+
+    let absIdx = -1;
+    for (let i = 0; i < this.candles.length; i++) {
+      if (norm(this.candles[i].time) >= targetMs) {
+        absIdx = i;
+        break;
+      }
+    }
+    if (absIdx < 0) return 0;
+    const { startIndex, slot } = this.view;
+    const rawX = (absIdx - startIndex) * slot + slot * 0.15;
+    if (rawX >= plotWidth) return plotWidth + 1; // off-screen right
+    return Math.max(0, rawX);
+  }
+
   checkZoneClick() {
     if (!this.hoverPoint || !this.zones.length) return;
-    const { y } = this.hoverPoint;
+    const { x, y } = this.hoverPoint;
+    const plotWidth = this.width - this.rightMargin;
     const clicked = this.zones.find(z => {
+      const startX = this._zoneStartX(z, plotWidth);
+      if (x < startX - 4 || x > plotWidth) return false;
       const yTop = this.priceToY(z.top);
       const yBottom = this.priceToY(z.bottom);
       const min = Math.min(yTop, yBottom);
@@ -810,10 +901,11 @@ class FinancialChart {
     ctx.clearRect(0, 0, w, h);
     ctx.setLineDash([]);
 
-    // Visible slice
+    // Visible slice (supports negative offsetIndex for blank space to the right of the latest bar)
     const total = this.candles.length;
-    const endIndex = Math.max(0, Math.min(total, total - this.offsetIndex));
-    const startIndex = Math.max(0, endIndex - this.visibleCount);
+    const virtualEnd = total - this.offsetIndex;
+    const endIndex = Math.max(0, Math.min(total, virtualEnd));
+    const startIndex = Math.max(0, virtualEnd - this.visibleCount);
     const visibleCandles = this.candles.slice(startIndex, endIndex);
     if (!visibleCandles.length) return;
 
@@ -853,7 +945,8 @@ class FinancialChart {
     const plotWidth = w - this.rightMargin;
     const plotHeight = h - this.bottomMargin - this.topMargin;
     const plotBottom = h - this.bottomMargin;
-    const candleSlot = plotWidth / visibleCandles.length;
+    const slotCount = Math.max(visibleCandles.length, virtualEnd - startIndex);
+    const candleSlot = plotWidth / slotCount;
     this.candleWidth = Math.max(1.5, Math.min(70, candleSlot * 0.72));
     this.candleSpacing = candleSlot - this.candleWidth;
 
@@ -1082,10 +1175,11 @@ class FinancialChart {
         ctx.lineTo(plotWidth, cmpY);
         ctx.stroke();
         ctx.setLineDash([]);
-        if (this.offsetIndex === 0) {
+        if (this.offsetIndex <= 0) {
+          const lastBarX = Math.min(plotWidth - 5, (visibleCandles.length - 1) * candleSlot + candleSlot / 2);
           ctx.fillStyle = laserColor;
           ctx.beginPath();
-          ctx.arc(plotWidth - 5, cmpY, 3.5, 0, Math.PI * 2);
+          ctx.arc(lastBarX, cmpY, 3.5, 0, Math.PI * 2);
           ctx.fill();
         }
         cmpBadge = { y: cmpY, color: laserColor, price: cmp };
@@ -1212,21 +1306,32 @@ class FinancialChart {
       const zMin = Math.min(yTop, yBottom), zMax = Math.max(yTop, yBottom);
       if (zMax < plotTop || zMin > plotBottom) continue; // fully off-screen
 
+      const startX = this._zoneStartX(z, plotWidth);
+      if (startX >= plotWidth) continue; // origin off-screen right
+      const boxW = Math.max(1, plotWidth - startX);
+
       const isDemand = z.type === 'demand';
       const isSelected = this.selectedZone && this.selectedZone.id === z.id;
       const fillColor = isDemand ? this.options.demandColor : this.options.supplyColor;
       const strokeColor = isDemand ? this.options.demandBorder : this.options.supplyBorder;
 
-      ctx.fillStyle = isSelected ? (isDemand ? 'rgba(16, 185, 129, 0.35)' : 'rgba(239, 68, 68, 0.35)') : fillColor;
-      ctx.fillRect(0, zMin, plotWidth, Math.max(1, zMax - zMin));
+      ctx.fillStyle = isSelected ? (isDemand ? 'rgba(16, 185, 129, 0.30)' : 'rgba(239, 68, 68, 0.30)') : fillColor;
+      ctx.fillRect(startX, zMin, boxW, Math.max(1, zMax - zMin));
+
+      // Origin left edge (solid vertical anchor)
+      ctx.strokeStyle = strokeColor;
+      ctx.lineWidth = isSelected ? 2 : 1.2;
+      ctx.setLineDash([]);
+      ctx.beginPath();
+      ctx.moveTo(Math.round(startX) + 0.5, zMin);
+      ctx.lineTo(Math.round(startX) + 0.5, zMax);
+      ctx.stroke();
 
       // Proximal (dotted)
       const proximalY = Math.round(this.priceToY(z.proximal)) + 0.5;
-      ctx.strokeStyle = strokeColor;
-      ctx.lineWidth = isSelected ? 2 : 1.2;
       ctx.setLineDash([4, 4]);
       ctx.beginPath();
-      ctx.moveTo(0, proximalY);
+      ctx.moveTo(startX, proximalY);
       ctx.lineTo(plotWidth, proximalY);
       ctx.stroke();
 
@@ -1234,7 +1339,7 @@ class FinancialChart {
       const distalY = Math.round(this.priceToY(z.distal)) + 0.5;
       ctx.setLineDash([]);
       ctx.beginPath();
-      ctx.moveTo(0, distalY);
+      ctx.moveTo(startX, distalY);
       ctx.lineTo(plotWidth, distalY);
       ctx.stroke();
 
@@ -1248,25 +1353,67 @@ class FinancialChart {
         }
       }
 
+      const rbTag = z.tradeScore ? ` · RB ${z.tradeScore.total}/14` : '';
       const scoreStr = z.score ? ` · ${z.score.toFixed(1)}` : '';
-      const decScoreStr = z.decisionScore ? ` (Dec ${z.decisionScore.toFixed(1)})` : '';
-      const tagText = `${isDemand ? 'DZ' : 'SZ'} ${z.pattern || 'RBR'}${scoreStr}${decScoreStr}${distanceTag}`;
+      const tagText = `${isDemand ? 'DZ' : 'SZ'} ${z.pattern || 'RBR'}${scoreStr}${rbTag}${distanceTag}`;
 
       ctx.font = 'bold 10px Inter, sans-serif';
-      const tw = ctx.measureText(tagText).width + 14;
-      // keep tag inside the visible plot vertically
-      const midY = Math.max(plotTop + 12, Math.min(plotBottom - 12, (zMin + zMax) / 2));
+      const tw = ctx.measureText(tagText).width + 12;
+      // Place tag at top-left of the zone box (matching institutional origin-to-right style)
+      const tagX = Math.max(4, Math.min(plotWidth - tw - 6, startX + 6));
+      const tagY = Math.max(plotTop + 2, Math.min(plotBottom - 18, zMin + 3));
 
-      ctx.fillStyle = isDemand ? '#064e3b' : '#7f1d1d';
+      ctx.fillStyle = isDemand ? 'rgba(6, 78, 59, 0.92)' : 'rgba(127, 29, 29, 0.92)';
       ctx.strokeStyle = strokeColor;
       ctx.lineWidth = 1;
-      this._rr(ctx, plotWidth - tw - 8, midY - 10, tw, 20, 4);
+      this._rr(ctx, tagX, tagY, tw, 16, 3);
       ctx.fill();
       ctx.stroke();
 
       ctx.fillStyle = '#ffffff';
-      ctx.textAlign = 'center';
-      ctx.fillText(tagText, plotWidth - tw / 2 - 8, midY + 3.5);
+      ctx.textAlign = 'left';
+      ctx.fillText(tagText, tagX + 6, tagY + 11.5);
+    }
+
+    // Highlighted zone from report / URL deep-link (yellow/gold dashed box)
+    if (this.highlightedZone && this.highlightedZone.low != null && this.highlightedZone.high != null) {
+      const hz = this.highlightedZone;
+      const yTop = this.priceToY(Math.max(hz.low, hz.high));
+      const yBottom = this.priceToY(Math.min(hz.low, hz.high));
+      const zMin = Math.min(yTop, yBottom), zMax = Math.max(yTop, yBottom);
+      if (zMax >= plotTop && zMin <= plotBottom) {
+        const startX = this._zoneStartX({ startTime: hz.startTime ?? hz.formationTime }, plotWidth);
+        if (startX < plotWidth) {
+          const boxW = Math.max(1, plotWidth - startX);
+          ctx.save();
+          ctx.fillStyle = 'rgba(250, 204, 21, 0.14)';
+          ctx.fillRect(startX, zMin, boxW, Math.max(2, zMax - zMin));
+
+          ctx.strokeStyle = '#facc15';
+          ctx.lineWidth = 1.6;
+          ctx.setLineDash([5, 4]);
+          ctx.strokeRect(startX + 0.5, zMin + 0.5, Math.max(1, boxW - 1), Math.max(2, zMax - zMin - 1));
+          ctx.setLineDash([]);
+
+          const labelText = hz.label || `${hz.type === 'supply' ? 'SZ' : 'DZ'} Highlight`;
+          ctx.font = 'bold 10px Inter, sans-serif';
+          const tw = ctx.measureText(labelText).width + 12;
+          const tagX = Math.max(4, Math.min(plotWidth - tw - 6, startX + 6));
+          const tagY = Math.max(plotTop + 2, Math.min(plotBottom - 18, zMin + 3));
+
+          ctx.fillStyle = 'rgba(30, 27, 14, 0.94)';
+          ctx.strokeStyle = '#facc15';
+          ctx.lineWidth = 1;
+          this._rr(ctx, tagX, tagY, tw, 16, 3);
+          ctx.fill();
+          ctx.stroke();
+
+          ctx.fillStyle = '#fef08a';
+          ctx.textAlign = 'left';
+          ctx.fillText(labelText, tagX + 6, tagY + 11.5);
+          ctx.restore();
+        }
+      }
     }
   }
 

@@ -8,7 +8,7 @@
     currentView: 'chart',
     symbol: 'COCHINSHIP',
     timeframe: '1d',
-    detectorVersion: 'v3',
+    detectorVersion: 'rulebook',
     zoneSide: 'all',
     freshOnly: true,
     minDecisionScore: 80,
@@ -16,7 +16,8 @@
     chart: null,
     candles: [],
     zones: [],
-    selectedZone: null
+    selectedZone: null,
+    zoneHighlight: null
   };
 
   // DOM Elements
@@ -190,10 +191,33 @@
     const view = params.get('view') || 'chart';
     const symbol = params.get('symbol') || state.symbol;
     const timeframe = params.get('timeframe') || state.timeframe;
+    const det = params.get('detectorVersion');
 
     state.currentView = view;
     state.symbol = symbol.toUpperCase();
     state.timeframe = timeframe;
+
+    if (det && ['v2', 'v3', 'rulebook'].includes(det)) {
+      state.detectorVersion = det;
+      const radio = document.querySelector(`input[name="opt-detector"][value="${det}"]`);
+      if (radio) radio.checked = true;
+    }
+
+    if (params.get('zoneHighlight') === '1') {
+      const low = parseFloat(params.get('zoneLow'));
+      const high = parseFloat(params.get('zoneHigh'));
+      if (Number.isFinite(low) && Number.isFinite(high)) {
+        state.zoneHighlight = {
+          type: params.get('zoneType') || 'demand',
+          low: Math.min(low, high),
+          high: Math.max(low, high),
+          formationTime: params.get('zoneFormation') ? Number(params.get('zoneFormation')) : null,
+          startTime: params.get('zoneStart') ? Number(params.get('zoneStart')) : null,
+          label: params.get('zoneLabel') || `${(params.get('zoneType') || 'demand') === 'demand' ? 'DZ' : 'SZ'} ${timeframe}`,
+          source: params.get('zoneSource') || 'zone-report'
+        };
+      }
+    }
   }
 
   function updateUrl() {
@@ -202,6 +226,18 @@
     if (state.currentView === 'chart') {
       params.set('symbol', state.symbol);
       params.set('timeframe', state.timeframe);
+      if (state.detectorVersion) params.set('detectorVersion', state.detectorVersion);
+      if (state.zoneHighlight) {
+        const hz = state.zoneHighlight;
+        params.set('zoneHighlight', '1');
+        params.set('zoneType', hz.type);
+        params.set('zoneLow', hz.low.toFixed(2));
+        params.set('zoneHigh', hz.high.toFixed(2));
+        if (hz.formationTime) params.set('zoneFormation', String(hz.formationTime));
+        if (hz.label) params.set('zoneLabel', hz.label);
+        if (hz.source) params.set('zoneSource', hz.source);
+        if (hz.startTime) params.set('zoneStart', String(hz.startTime));
+      }
     }
     const newUrl = `${window.location.pathname}?${params.toString()}`;
     window.history.pushState({}, '', newUrl);
@@ -425,6 +461,11 @@
     }
 
     // Zone Distance Report Filters (Instant reactivity)
+    const initCtxEl = document.getElementById('zones-filter-context');
+    const initPurposeWrap = document.getElementById('zones-purpose-wrap');
+    if (initCtxEl && initPurposeWrap) {
+      initPurposeWrap.style.display = initCtxEl.value === 'off' ? 'none' : 'flex';
+    }
     [
       'zones-filter-detector', 'zones-filter-timeframe', 'zones-filter-side', 
       'zones-filter-maxdist', 'zones-filter-context', 'zones-filter-purpose', 
@@ -653,23 +694,29 @@
 
     // 2. Fetch or Calculate Zones
     state.zones = [];
-    if (state.detectorVersion === 'v3' && !isLiveUpstox) {
-      try {
-        const zoneRes = await fetch(`/api/zones/detect?symbol=${state.symbol}&timeframe=${state.timeframe}&version=v3`, { cache: 'no-store' });
-        const zoneData = await zoneRes.json();
-        state.zones = zoneData.zones || [];
-      } catch (e) {
-        state.zones = [];
+    if (state.detectorVersion === 'rulebook') {
+      if (window.ZoneRules && state.candles.length >= 4) {
+        state.zones = window.ZoneRules.detectZonesRulebook(state.candles, state.timeframe);
       }
-    }
+    } else {
+      if (state.detectorVersion === 'v3' && !isLiveUpstox) {
+        try {
+          const zoneRes = await fetch(`/api/zones/detect?symbol=${state.symbol}&timeframe=${state.timeframe}&version=v3`, { cache: 'no-store' });
+          const zoneData = await zoneRes.json();
+          state.zones = zoneData.zones || [];
+        } catch (e) {
+          state.zones = [];
+        }
+      }
 
-    // If no static V3 zones exist or when streaming live Upstox candles:
-    // Detect zones dynamically on the actual live candles using the client-side ZoneEngine!
-    if (!state.zones || state.zones.length === 0 || isLiveUpstox) {
-      if (window.ZoneEngine && state.candles.length >= 5) {
-        state.zones = window.ZoneEngine.detectZonesV2(state.candles, state.timeframe);
-      } else {
-        state.zones = [];
+      // If no static V3 zones exist or when streaming live Upstox candles:
+      // Detect zones dynamically on the actual live candles using the client-side ZoneEngine!
+      if (!state.zones || state.zones.length === 0 || isLiveUpstox) {
+        if (window.ZoneEngine && state.candles.length >= 5) {
+          state.zones = window.ZoneEngine.detectZonesV2(state.candles, state.timeframe);
+        } else {
+          state.zones = [];
+        }
       }
     }
 
@@ -697,6 +744,11 @@
 
     if (options.live) state.chart.applyLiveUpdate(state.candles, visibleZones);
     else state.chart.setData(state.candles, visibleZones);
+
+    if (state.chart) {
+      state.chart.setHighlightedZone(state.zoneHighlight);
+    }
+    renderZoneHighlightCard();
 
     if (state.selectedZone && elements.zoneDrawer.classList.contains('open')) {
       const prev = state.selectedZone;
@@ -769,6 +821,58 @@
     loadChartData();
   }
 
+  function renderZoneHighlightCard() {
+    const container = elements.chartContainer;
+    if (!container) return;
+    let card = document.getElementById('zone-highlight-card');
+    if (!state.zoneHighlight) {
+      if (card) card.remove();
+      return;
+    }
+
+    const hz = state.zoneHighlight;
+    const isMatch = state.zones.some(z => {
+      const zLow = Math.min(z.bottom ?? z.distal, z.top ?? z.proximal);
+      const zHigh = Math.max(z.bottom ?? z.distal, z.top ?? z.proximal);
+      return z.type === hz.type && Math.max(zLow, hz.low) <= Math.min(zHigh, hz.high);
+    });
+
+    if (!card) {
+      card = document.createElement('div');
+      card.id = 'zone-highlight-card';
+      card.className = 'zone-highlight-card';
+      container.appendChild(card);
+    }
+
+    const sideShort = hz.type === 'demand' ? 'DZ' : 'SZ';
+    card.innerHTML = `
+      <div class="zh-title">${hz.label || `${sideShort} Highlight`}</div>
+      <div class="zh-meta">${state.timeframe} · ${sideShort} · ${hz.low.toFixed(2)}–${hz.high.toFixed(2)}</div>
+      <div class="zh-status">${isMatch ? 'Matches a current detected zone' : 'Highlighted zone range'}</div>
+      <div class="zh-source">Source: ${hz.source || 'zone-report'}</div>
+      <div class="zh-actions">
+        <button type="button" class="zh-btn" id="zh-btn-latest">Return to latest</button>
+        <button type="button" class="zh-btn" id="zh-btn-clear">Clear highlight</button>
+      </div>
+    `;
+
+    card.querySelector('#zh-btn-latest')?.addEventListener('click', (e) => {
+      e.stopPropagation();
+      if (state.chart) {
+        state.chart.offsetIndex = typeof state.chart._defaultRightPad === 'function' ? state.chart._defaultRightPad() : 0;
+        state.chart.requestRender();
+      }
+    });
+
+    card.querySelector('#zh-btn-clear')?.addEventListener('click', (e) => {
+      e.stopPropagation();
+      state.zoneHighlight = null;
+      if (state.chart) state.chart.setHighlightedZone(null);
+      renderZoneHighlightCard();
+      updateUrl();
+    });
+  }
+
   // Open Zone Details Drawer
   function openZoneDrawer(zone) {
     state.selectedZone = zone;
@@ -808,16 +912,104 @@
     document.getElementById('drawer-comp-achievement').textContent = (b.achievement || (b.origin || 0)).toFixed(1);
 
     // Trade Geometry
-    document.getElementById('drawer-entry').textContent = `₹${geom.entry.toFixed(2)}`;
-    document.getElementById('drawer-stop').textContent = `₹${geom.stop.toFixed(2)}`;
-    document.getElementById('drawer-target').textContent = `₹${geom.target.toFixed(2)}`;
-    document.getElementById('drawer-rr').textContent = geom.riskReward ? `1 : ${geom.riskReward}` : '-';
+    const dispEntry = zone.entry != null ? zone.entry : geom.entry;
+    const dispStop = zone.stopLoss != null ? zone.stopLoss : (zone.stop != null ? zone.stop : geom.stop);
+    const dispTarget = zone.target != null ? zone.target : geom.target;
+    const dispRR = zone.rr != null ? zone.rr : geom.riskReward;
+    document.getElementById('drawer-entry').textContent = `₹${dispEntry.toFixed(2)}`;
+    document.getElementById('drawer-stop').textContent = `₹${dispStop.toFixed(2)}`;
+    document.getElementById('drawer-target').textContent = `₹${dispTarget.toFixed(2)}`;
+    document.getElementById('drawer-rr').textContent = dispRR ? `1 : ${dispRR}` : '-';
     document.getElementById('drawer-distance').textContent = `${geom.distancePercent.toFixed(2)}%`;
+
+    // Rulebook 14-point Trade Score & Details
+    const rbSection = document.getElementById('drawer-rulebook-section');
+    if (rbSection) {
+      if (zone.tradeScore && zone.tradeScore.breakdown) {
+        const ts = zone.tradeScore;
+        const bk = ts.breakdown;
+        rbSection.style.display = 'block';
+        document.getElementById('drawer-rb-total').textContent = ts.total;
+        document.getElementById('drawer-rb-pattern').textContent = `${zone.pattern || '-'} · ${zone.strength || 'Normal'}`;
+        document.getElementById('drawer-rb-entrytype').textContent = zone.entryType || 'Entry Type 1';
+        const loc = zone.locationOnCurve;
+        document.getElementById('drawer-rb-curve').textContent = loc ? `${loc.zone} (${loc.percent}%) · ${loc.action}` : '-';
+        document.getElementById('drawer-rb-fresh').textContent = `${bk.freshness} / 3`;
+        document.getElementById('drawer-rb-str').textContent = `${bk.strength} / 2`;
+        document.getElementById('drawer-rb-base').textContent = `${bk.timeAtBase} / 2 (${zone.baseCount ?? 0} base)`;
+        document.getElementById('drawer-rb-ma').textContent = `Sec ${bk.sector}/2 · EMA20 ${bk.ema20}/1 · MA ${bk.crossover}/1`;
+        document.getElementById('drawer-rb-extra').textContent = `Gap ${bk.gaps}/1 · Candle ${bk.candlesticks}/1 · RSI ${bk.rsiStochastic}/1`;
+      } else {
+        rbSection.style.display = 'none';
+      }
+    }
+
+    // Trading Skills: Position Sizer, VCP Check, and Pre-Trade Discipline Gate
+    if (window.TradingSkills) {
+      const updateDrawerSkills = () => {
+        const capEl = document.getElementById('sizer-capital');
+        const riskEl = document.getElementById('sizer-risk-pct');
+        const capital = parseFloat(capEl?.value || '100000') || 100000;
+        const riskPct = parseFloat(riskEl?.value || '1.0') || 1.0;
+
+        const sz = window.TradingSkills.positionSizer({
+          accountSize: capital,
+          entry: dispEntry,
+          stopLoss: dispStop,
+          riskPct,
+          maxPositionPct: 25
+        });
+        document.getElementById('drawer-sizer-shares').textContent = `${sz.shares} qty`;
+        document.getElementById('drawer-sizer-val').textContent = `₹${sz.positionValue.toLocaleString('en-IN')} (${sz.positionPct}%)`;
+        document.getElementById('drawer-sizer-risk').textContent = `₹${sz.actualRisk.toLocaleString('en-IN')} (${sz.riskPct}%)`;
+
+        const vcp = state.candles.length >= 60 ? window.TradingSkills.detectVCP(state.candles) : null;
+        const vcpEl = document.getElementById('drawer-vcp-state');
+        if (vcpEl) {
+          vcpEl.textContent = vcp ? `${vcp.state} (${vcp.vcpScore}/100)` : 'Need 60+ bars';
+        }
+
+        const ta = state.candles.length >= 20 ? window.TradingSkills.analyzeTechnicalChart(state.candles) : null;
+        const taEl = document.getElementById('drawer-ta-state');
+        if (taEl) {
+          taEl.textContent = ta ? `${ta.trend} (${ta.maAlignment.replace('_', ' ')}) · ${ta.volumeSignal}` : '-';
+        }
+
+        const gate = window.TradingSkills.evaluatePreTradeGate({
+          entryInWrittenPlan: true,
+          stopPredefined: dispStop > 0,
+          sizeWithinPlan: sz.shares > 0 && sz.constraintApplied === 'none',
+          plannedRisk: sz.plannedRisk,
+          actualRisk: sz.actualRisk,
+          riskReward: dispRR || 0
+        }, {
+          circuitBreakerDecision: 'TRADING_ALLOWED',
+          exposurePosture: state.marketPosture?.posture || 'SELECTIVE'
+        });
+
+        const gateBadge = document.getElementById('drawer-gate-badge');
+        const gateReasons = document.getElementById('drawer-gate-reasons');
+        if (gateBadge) {
+          gateBadge.textContent = gate.decision;
+          gateBadge.className = `badge ${gate.decision === 'GO' ? 'badge-perfect' : gate.decision === 'NO_GO' ? 'badge-weak' : 'badge-good'}`;
+        }
+        if (gateReasons) {
+          gateReasons.textContent = gate.reasons.length ? gate.reasons.join(' · ') : 'All discipline checks passed';
+        }
+      };
+
+      updateDrawerSkills();
+      const capInput = document.getElementById('sizer-capital');
+      const riskSelect = document.getElementById('sizer-risk-pct');
+      if (capInput) capInput.oninput = updateDrawerSkills;
+      if (riskSelect) riskSelect.onchange = updateDrawerSkills;
+    }
   }
 
   // Zone Distance Report State & Handlers
   let zonesDataRows = [];
   let zonesSort = { field: 'decisionScore', dir: 'desc' };
+  let zonesReportReqId = 0;
 
   function getSectorClass(sec) {
     if (!sec) return 'default';
@@ -895,10 +1087,12 @@
       await new Promise(r => setTimeout(r, 200));
     }
 
+    const reqId = ++zonesReportReqId;
     try {
       const url = `/api/reports/zones?universe=${universe}&timeframe=${timeframe}&zoneType=${zoneType}&maxDistancePercent=${maxDist}&contextMode=${contextMode}&purpose=${purpose}&minScore=${minScore}&minDecisionScore=${minDecisionScore}&detectorVersion=${detectorVersion}&freshOnly=${freshOnly}&q=${encodeURIComponent(query)}`;
       const res = await fetch(url, { cache: 'no-store' });
       const data = await res.json();
+      if (reqId !== zonesReportReqId) return; // Discard stale response if user changed filters
       zonesDataRows = data.rows || [];
 
       // Update KPIs
@@ -1074,6 +1268,8 @@
             ${decScore.toFixed(1)}
           </span>
           <span style="display:block;font-size:10px;color:var(--text-subtle);margin-top:2px">(${r.score ? r.score.toFixed(1) : '-'} ${adjStr})</span>
+          ${r.tradeScore ? `<span style="display:block;font-size:10px;color:#38bdf8;margin-top:2px;font-weight:600">RB ${r.tradeScore.total}/14 · ${r.entryType || 'Type 1'}</span>` : ''}
+          ${r.locationOnCurve ? `<span style="display:block;font-size:10px;color:#70e5ba">${r.locationOnCurve.zone} (${r.locationOnCurve.percent}%)</span>` : ''}
         </td>
         <td>
           <strong>${r.riskReward != null ? r.riskReward.toFixed(2) + 'R' : '-'}</strong>
@@ -1112,11 +1308,24 @@
           e.preventDefault();
           const sym = btn.dataset.sym || r.symbol;
           const tf = btn.dataset.tf || r.timeframe || '1d';
+          const det = document.getElementById('zones-filter-detector')?.value || state.detectorVersion;
           state.symbol = sym;
           state.timeframe = tf;
+          state.detectorVersion = det;
+          state.zoneHighlight = {
+            type: isDemand ? 'demand' : 'supply',
+            low: parseFloat(zoneLow),
+            high: parseFloat(zoneHigh),
+            startTime: r.startTime || r.legOutTime || null,
+            formationTime: r.legOutTime || null,
+            label: `${r.pattern || (isDemand ? 'DBR' : 'RBD')} ${tf} ${isDemand ? 'DZ' : 'SZ'}`,
+            source: 'zone-report'
+          };
           document.querySelectorAll('.tf-btn').forEach(b => {
             b.classList.toggle('active', b.dataset.tf === tf);
           });
+          const radio = document.querySelector(`input[name="opt-detector"][value="${det}"]`);
+          if (radio) radio.checked = true;
           switchView('chart');
         });
       });
@@ -1419,6 +1628,8 @@
         <td>
           ${coincBadge}
           <span class="subtle-meta">${r.purposeLabel || 'Monthly Income'}</span>
+          ${r.mtfConfig ? `<span class="subtle-meta" style="color:#38bdf8;font-weight:600">HTF ${r.mtfConfig.htf} · ITF ${r.mtfConfig.itf} · LTF ${r.mtfConfig.ltf}</span>` : ''}
+          ${r.tradeScore ? `<span class="subtle-meta" style="color:#70e5ba">RB ${r.tradeScore.total}/14</span>` : ''}
         </td>
         <td>
           <span class="badge badge-htf">${r.htf || '1M'}</span>
@@ -1469,22 +1680,55 @@
 
       // Deep linking to HTF chart
       tr.querySelector('.btn-htf-zone').addEventListener('click', () => {
+        const det = document.getElementById('conf-filter-detector')?.value || state.detectorVersion;
         state.symbol = r.symbol;
         state.timeframe = r.htf || '1M';
+        state.detectorVersion = det;
+        state.zoneHighlight = {
+          type: isDemand ? 'demand' : 'supply',
+          low: Math.min(htfBottom, htfTop),
+          high: Math.max(htfBottom, htfTop),
+          startTime: r.htfStartTime || null,
+          formationTime: r.htfLegOutTime || null,
+          label: `${r.htf || '1M'} ${isDemand ? 'DZ' : 'SZ'}`,
+          source: 'confluence-report'
+        };
         switchView('chart');
       });
 
       // Deep linking to LTF chart
       tr.querySelector('.btn-ltf-zone').addEventListener('click', () => {
+        const det = document.getElementById('conf-filter-detector')?.value || state.detectorVersion;
         state.symbol = r.symbol;
         state.timeframe = r.ltf || '1d';
+        state.detectorVersion = det;
+        state.zoneHighlight = {
+          type: isDemand ? 'demand' : 'supply',
+          low: Math.min(ltfBottom, ltfTop),
+          high: Math.max(ltfBottom, ltfTop),
+          startTime: r.ltfStartTime || null,
+          formationTime: r.ltfLegOutTime || null,
+          label: `${r.ltf || '1d'} ${isDemand ? 'DZ' : 'SZ'}`,
+          source: 'confluence-report'
+        };
         switchView('chart');
       });
 
       // Open Chart
       tr.querySelector('.btn-open-chart').addEventListener('click', () => {
+        const det = document.getElementById('conf-filter-detector')?.value || state.detectorVersion;
         state.symbol = r.symbol;
         state.timeframe = r.ltf || '1d';
+        state.detectorVersion = det;
+        state.zoneHighlight = {
+          type: isDemand ? 'demand' : 'supply',
+          low: Math.min(ltfBottom, ltfTop),
+          high: Math.max(ltfBottom, ltfTop),
+          startTime: r.ltfStartTime || null,
+          formationTime: r.ltfLegOutTime || null,
+          label: `${r.ltf || '1d'} ${isDemand ? 'DZ' : 'SZ'}`,
+          source: 'confluence-report'
+        };
         switchView('chart');
       });
 
@@ -1623,6 +1867,39 @@
   // Dashboard Items
   async function loadDashboard() {
     try {
+      // Load Exposure Coach & NSE Market Breadth in parallel
+      fetch('/api/skills/market-posture', { cache: 'no-store' })
+        .then(r => r.json())
+        .then(p => {
+          state.marketPosture = p;
+          const labelEl = document.getElementById('posture-label');
+          const ceilEl = document.getElementById('posture-ceiling');
+          const scoreEl = document.getElementById('posture-score');
+          const advEl = document.getElementById('posture-advancers');
+          const ema50El = document.getElementById('posture-ema50');
+          const ema200El = document.getElementById('posture-ema200');
+          if (labelEl) {
+            labelEl.textContent = p.posture || 'SELECTIVE';
+            labelEl.style.color = p.posture === 'RISK_ON' ? '#10b981' : p.posture === 'DEFENSIVE' ? '#ef4444' : '#f59e0b';
+          }
+          if (ceilEl) ceilEl.textContent = `Exposure Ceiling: ${p.exposureCeiling ?? 50}%`;
+          if (scoreEl) scoreEl.textContent = `${p.compositeScore ?? 50} / 100`;
+          if (advEl && p.breadth) advEl.textContent = `Advancers: ${p.breadth.advancersPct}% (${p.breadth.total} stocks)`;
+          if (ema50El && p.breadth) ema50El.textContent = `${p.breadth.aboveEma50Pct}% > 50 EMA`;
+          if (ema200El && p.breadth) ema200El.textContent = `> 200 SMA: ${p.breadth.aboveSma200Pct}% · > 20 EMA: ${p.breadth.aboveEma20Pct}%`;
+          const cbEl = document.getElementById('posture-cb');
+          const topSubEl = document.getElementById('posture-top-sub');
+          if (cbEl && p.topRisk) {
+            cbEl.textContent = `${p.topRisk.riskZone} (${p.topRisk.topRiskScore}/100)`;
+            cbEl.style.color = p.topRisk.riskZone === 'LOW_RISK' ? '#10b981' : p.topRisk.riskZone === 'MODERATE_RISK' ? '#f59e0b' : '#ef4444';
+          }
+          if (topSubEl && p.topRisk && p.sectorRotation) {
+            const topSec = p.sectorRotation.sectors?.[0]?.sector || '-';
+            topSubEl.textContent = `Dist: ${p.topRisk.distributionDays}d · ${p.sectorRotation.cyclePhase} (Lead: ${topSec})`;
+          }
+        })
+        .catch(() => {});
+
       const res = await fetch('/api/dashboard/items', { cache: 'no-store' });
       const data = await res.json();
       const items = data.items || [];

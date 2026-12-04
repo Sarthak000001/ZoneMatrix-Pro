@@ -975,6 +975,65 @@ button,
     color: #f43f5e;
 }
 
+/* Zone Highlight Callout Card (matching report deep-link overlay) */
+.zone-highlight-card {
+    position: absolute;
+    top: 14px;
+    right: 92px;
+    z-index: 26;
+    background: rgba(28, 25, 14, 0.94);
+    backdrop-filter: blur(10px);
+    -webkit-backdrop-filter: blur(10px);
+    border: 1px solid rgba(250, 204, 21, 0.55);
+    border-radius: 9px;
+    padding: 10px 12px;
+    min-width: 215px;
+    box-shadow: 0 10px 28px rgba(0, 0, 0, 0.48);
+    color: #fef3c7;
+    font-size: 11.5px;
+    line-height: 1.45;
+}
+
+.zone-highlight-card .zh-title {
+    font-size: 13px;
+    font-weight: 800;
+    color: #fde047;
+    margin-bottom: 2px;
+}
+
+.zone-highlight-card .zh-meta {
+    font-weight: 600;
+    color: #fef9c3;
+}
+
+.zone-highlight-card .zh-status,
+.zone-highlight-card .zh-source {
+    color: #cbd5e1;
+    font-size: 11px;
+}
+
+.zone-highlight-card .zh-actions {
+    display: flex;
+    gap: 8px;
+    margin-top: 8px;
+}
+
+.zone-highlight-card .zh-btn {
+    background: rgba(250, 204, 21, 0.12);
+    border: 1px solid rgba(250, 204, 21, 0.4);
+    color: #fef08a;
+    border-radius: 6px;
+    padding: 4px 8px;
+    font-size: 11px;
+    font-weight: 600;
+    cursor: pointer;
+    transition: background 0.15s ease;
+}
+
+.zone-highlight-card .zh-btn:hover {
+    background: rgba(250, 204, 21, 0.24);
+}
+
 /* ---------- Print ---------- */
 @media print {
 

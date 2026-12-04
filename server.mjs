@@ -5,7 +5,10 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import './env.mjs';
 import { upstox } from './upstox-service.mjs';
-import { aggregateDaily, ensureDailyHistory, getSyncStatus, isIntradayTimeframe, startEquitySync } from './nse-history.mjs';
+import { aggregateDaily, ensureDailyHistory, getSyncStatus, isIntradayTimeframe, readStored, startEquitySync } from './nse-history.mjs';
+import './public/js/zone-rules.js';
+import './public/js/trading-skills.js';
+
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -75,9 +78,34 @@ function asNumber(value) {
   return Number.isFinite(n) ? n : null;
 }
 
+const SECTOR_KEYWORDS = [
+  ['Banking', 'Banking Services', ['BANK', 'BNK']],
+  ['Healthcare', 'Pharmaceuticals', ['PHARMA', 'HEALTH', 'DRUG', 'BIO', 'HOSPITAL', 'LAB']],
+  ['Technology', 'IT & Software', ['TECH', 'INFO', 'SOFT', 'SYSTEM', 'DIGITAL', 'DATA']],
+  ['Metals & Mining', 'Metals', ['STEEL', 'METAL', 'MINING', 'ALUM', 'ZINC', 'COPPER']],
+  ['Automobile', 'Automotive', ['AUTO', 'MOTOR', 'TYRE', 'WHEEL', 'FORGE']],
+  ['Energy & Power', 'Energy & Utilities', ['POWER', 'ENERGY', 'OIL', 'GAS', 'SOLAR', 'PETRO']],
+  ['Infrastructure', 'Construction & EPC', ['CEMENT', 'INFRA', 'BUILD', 'CONST', 'ENGINEER']],
+  ['Financial Services', 'Financial Services', ['FIN', 'CAP', 'SECURIT', 'INVEST', 'MUTUAL', 'INSUR']],
+  ['Chemicals', 'Chemicals', ['CHEM', 'FERT', 'AGRO', 'POLY']],
+  ['FMCG', 'Consumer Goods', ['FOOD', 'BEVERAGE', 'DAIRY', 'CONSUMER', 'SUGAR', 'TEA']]
+];
+
+function inferSector(sym, nm = '') {
+  const text = `${sym || ''} ${nm || ''}`.toUpperCase();
+  for (const [sector, industry, keys] of SECTOR_KEYWORDS) {
+    if (keys.some(k => text.includes(k))) return { sector, industry };
+  }
+  return { sector: 'Diversified', industry: 'Equities' };
+}
+
+const rulebookReportCache = new Map();
+const RULEBOOK_CACHE_TTL_MS = 60 * 1000;
+
 async function livePriceMap(entries) {
   const prices = new Map();
-  if (!upstox.config.accessToken) {
+  const st = upstox.getStatus();
+  if (!st.isActive || st.isExpired) {
     return { prices, source: 'snapshot' };
   }
 
@@ -579,9 +607,25 @@ const server = http.createServer(async (req, res) => {
 
     // 8. Zone detection (GET /api/zones/detect)
     if (pathname === '/api/zones/detect') {
-      const symbol = parsedUrl.searchParams.get('symbol') || 'COCHINSHIP';
+      const symbol = (parsedUrl.searchParams.get('symbol') || 'COCHINSHIP').toUpperCase();
+      const timeframe = parsedUrl.searchParams.get('timeframe') || '1d';
       const version = parsedUrl.searchParams.get('version') || 'v3';
-      
+      const purpose = parsedUrl.searchParams.get('purpose') || 'MIT';
+
+      if (version === 'rulebook') {
+        const ZR = globalThis.ZoneRules;
+        const history = await ensureDailyHistory(symbol);
+        const candles = aggregateDaily(history.candles || [], timeframe) || [];
+        const zones = ZR ? ZR.detectZonesRulebook(candles, timeframe, { purpose }) : [];
+        return sendJson(res, 200, {
+          version: 'rulebook',
+          algorithmVersion: 'zone-rulebook-v1',
+          symbol,
+          timeframe,
+          zones
+        });
+      }
+
       if (zoneCache[symbol]) {
         return sendJson(res, 200, zoneCache[symbol]);
       }
@@ -593,6 +637,64 @@ const server = http.createServer(async (req, res) => {
       }
 
       return sendJson(res, 200, { version: 'v3', algorithmVersion: 'dz-v3-canonical-6', zones: [] });
+    }
+
+    // 8b. Trading Skills: Market Breadth & Exposure Coach Posture (GET /api/skills/market-posture)
+    if (pathname === '/api/skills/market-posture') {
+      const cacheKey = 'skills:market-posture';
+      const cached = rulebookReportCache.get(cacheKey);
+      if (cached && (Date.now() - cached.at) < 5 * 60 * 1000) {
+        return sendJson(res, 200, cached.payload);
+      }
+
+      const TS = globalThis.TradingSkills;
+      const calcEmaLast = (vals, p) => {
+        if (!vals.length) return null;
+        const k = 2 / (p + 1);
+        let e = vals[0];
+        for (let i = 1; i < vals.length; i++) e = vals[i] * k + e * (1 - k);
+        return e;
+      };
+      const allInsts = (instrumentsData.instruments || []).filter(i => i.instrumentType === 'EQ' || i.segment === 'NSE_EQ').slice(0, 250);
+      const summaries = [];
+      for (const inst of allInsts) {
+        const stored = readStored(inst.symbol);
+        const daily = stored?.candles;
+        if (!daily || daily.length < 50) continue;
+        const tail = daily.slice(-252);
+        const closes = tail.map(c => Number(c.close));
+        const last = closes[closes.length - 1];
+        const prev = closes[closes.length - 2] || last;
+        const sma200Slice = closes.slice(-Math.min(200, closes.length));
+        const sma200 = sma200Slice.reduce((a, b) => a + b, 0) / sma200Slice.length;
+        summaries.push({
+          symbol: inst.symbol,
+          sector: inst.sector || 'Diversified',
+          close: last,
+          changePct: prev > 0 ? ((last - prev) / prev) * 100 : 0,
+          ema20: calcEmaLast(closes.slice(-60), 20),
+          ema50: calcEmaLast(closes.slice(-120), 50),
+          sma200,
+          high252: Math.max(...tail.map(c => Number(c.high)))
+        });
+      }
+      const posture = TS ? TS.analyzeMarketBreadthAndExposure(summaries) : { compositeScore: 50, exposureCeiling: 50, posture: 'SELECTIVE', breadth: { total: 0 } };
+      const sectorRotation = TS ? TS.analyzeSectorRotation(summaries) : { sectors: [], sectorMap: {}, cyclePhase: 'Mid Cycle Expansion' };
+      const indexProxy = readStored('NIFTY') || readStored('NIFTYBEES') || readStored('RELIANCE');
+      const topRisk = TS ? TS.detectMarketTopRisk(indexProxy?.candles || [], posture) : { topRiskScore: 25, riskZone: 'LOW_RISK', distributionDays: 0, signals: [] };
+      const payload = { ...posture, sectorRotation, topRisk, updatedAt: new Date().toISOString() };
+      rulebookReportCache.set(cacheKey, { at: Date.now(), payload });
+      return sendJson(res, 200, payload);
+    }
+
+    // 8c. Trading Skills: VCP & Stage 2 Screener (GET /api/skills/vcp)
+    if (pathname === '/api/skills/vcp') {
+      const symbol = (parsedUrl.searchParams.get('symbol') || 'COCHINSHIP').toUpperCase();
+      const TS = globalThis.TradingSkills;
+      const history = await ensureDailyHistory(symbol);
+      const candles = history?.candles || [];
+      const vcp = TS ? TS.detectVCP(candles) : { isStage2: false, isVcp: false, vcpScore: 0, state: 'Unavailable' };
+      return sendJson(res, 200, { symbol, ...vcp });
     }
 
     // 9. Reports: Zones (GET /api/reports/zones)
@@ -608,6 +710,219 @@ const server = http.createServer(async (req, res) => {
       const purpose = parsedUrl.searchParams.get('purpose') || 'MIT';
       const detectorVersion = parsedUrl.searchParams.get('detectorVersion') || 'v2';
       const q = (parsedUrl.searchParams.get('q') || parsedUrl.searchParams.get('query') || '').trim().toLowerCase();
+
+      // Genuine Rulebook Scan across real NSE candle files + Live Upstox quotes
+      if (detectorVersion === 'rulebook' && globalThis.ZoneRules) {
+        const rbCacheKey = `zones:${universe}:${timeframe}:${zoneType}:${maxDistance}:${freshOnly}:${contextMode}:${purpose}:${minScore}:${minDecisionScore}:${q}`;
+        const cachedRb = rulebookReportCache.get(rbCacheKey);
+        if (cachedRb && (Date.now() - cachedRb.at) < RULEBOOK_CACHE_TTL_MS) {
+          return sendJson(res, 200, cachedRb.payload);
+        }
+        const ZR = globalThis.ZoneRules;
+        const mtf = ZR.mtfConfig(purpose);
+        const tfScan = ['1d', '1w', '1M', '3M', '6M', '1Y'].includes(timeframe) ? timeframe : '1d';
+        const htfTf = ['1M', '1w', '1d'].includes(mtf.htf) ? mtf.htf : '1w';
+        const allInsts = (instrumentsData.instruments || []).filter(i => i.instrumentType === 'EQ' || i.segment === 'NSE_EQ');
+        let scanPool = allInsts;
+        const u = (universe || 'all').toLowerCase();
+        const secOf = (i) => i.sector || inferSector(i.symbol, i.name).sector;
+        if (u === 'nifty50') scanPool = allInsts.slice(0, 50);
+        else if (u === 'nifty100') scanPool = allInsts.slice(0, 100);
+        else if (u === 'nifty500') scanPool = allInsts.slice(0, 497);
+        else if (u === 'niftyauto') scanPool = allInsts.filter(i => secOf(i) === 'Automobile');
+        else if (u === 'niftybank') scanPool = allInsts.filter(i => secOf(i) === 'Banking');
+        else if (u === 'niftyit') scanPool = allInsts.filter(i => secOf(i) === 'Technology');
+        else if (u === 'niftymetal') scanPool = allInsts.filter(i => secOf(i) === 'Metals & Mining' || secOf(i).includes('Metal'));
+        else if (u === 'niftyenergy' || u === 'niftyoilgas') scanPool = allInsts.filter(i => secOf(i).includes('Energy'));
+        else if (u === 'niftyfmcg') scanPool = allInsts.filter(i => secOf(i) === 'FMCG');
+        else if (u === 'niftyhealthcare' || u === 'niftypharma') scanPool = allInsts.filter(i => secOf(i) === 'Healthcare' || secOf(i) === 'Pharmaceuticals');
+        else if (u === 'niftyfinancialservices' || u === 'niftynbfc') scanPool = allInsts.filter(i => secOf(i) === 'Financial Services' || secOf(i) === 'Banking');
+        else if (u === 'niftychemicals') scanPool = allInsts.filter(i => secOf(i) === 'Chemicals');
+        else if (u === 'niftycement' || u === 'niftyconstruction' || u === 'niftycapitalgoods') {
+          scanPool = allInsts.filter(i => ['Construction', 'Infrastructure', 'Capital Goods'].includes(secOf(i)));
+        }
+        if (q) {
+          scanPool = scanPool.filter(i => (i.symbol || '').toLowerCase().includes(q) || (i.name || '').toLowerCase().includes(q));
+        }
+
+        // 1. Fetch live Upstox LTP quotes FIRST only when token is active & valid (cap to 200 symbols for fast response)
+        const stUpstox = upstox.getStatus();
+        const liveQuote = (stUpstox.isActive && !stUpstox.isExpired)
+          ? await Promise.race([
+              livePriceMap(scanPool.slice(0, 200)),
+              new Promise(r => setTimeout(() => r({ prices: new Map(), source: 'snapshot' }), 3000))
+            ])
+          : { prices: new Map(), source: 'snapshot' };
+        const nowSec = Math.floor(Date.now() / 1000);
+
+        let rbRows = [];
+        let withHistoryCount = 0;
+        const needHtf = contextMode !== 'off';
+        for (const inst of scanPool) {
+          const stored = readStored(inst.symbol);
+          const dailyRaw = stored?.candles;
+          if (!dailyRaw || dailyRaw.length < 15) continue;
+          withHistoryCount += 1;
+
+          // Merge live Upstox LTP onto the latest candle before running Rulebook detection
+          const liveCmp = liveQuote.prices.get(String(inst.symbol).toUpperCase());
+          let daily = dailyRaw;
+          if (liveCmp != null && liveCmp > 0) {
+            const last = dailyRaw[dailyRaw.length - 1];
+            const sameDay = Math.abs(nowSec - last.time) < 86400;
+            if (sameDay) {
+              daily = [
+                ...dailyRaw.slice(0, -1),
+                {
+                  ...last,
+                  high: Math.max(last.high, liveCmp),
+                  low: Math.min(last.low, liveCmp),
+                  close: liveCmp
+                }
+              ];
+            } else {
+              daily = [
+                ...dailyRaw,
+                {
+                  time: nowSec,
+                  open: liveCmp,
+                  high: liveCmp,
+                  low: liveCmp,
+                  close: liveCmp,
+                  volume: last.volume || 0
+                }
+              ];
+            }
+          }
+
+          const agg = aggregateDaily(daily, tfScan) || [];
+          const candles = agg.slice(-180);
+          if (candles.length < 4) continue;
+
+          const cmp = candles[candles.length - 1].close;
+          const secInfo = rulebookReportCache.get('skills:market-posture')?.payload?.sectorRotation?.sectorMap?.[inst.sector || 'Diversified'];
+          const zones = ZR.detectZonesRulebook(candles, tfScan, {
+            purpose,
+            sectorAligned: secInfo ? secInfo.alignedForDemand : false
+          });
+          if (!zones.length) continue;
+
+          // Compute HTF zones for the selected Purpose only when Context alignment is requested or for top matches
+          let htfZones = [];
+          if (needHtf) {
+            const htfCandles = (aggregateDaily(daily, htfTf) || []).slice(-120);
+            if (htfCandles.length >= 6) {
+              htfZones = ZR.detectZonesRulebook(htfCandles, htfTf, { purpose });
+            }
+          }
+
+          for (const z of zones) {
+            if (zoneType !== 'all' && z.type !== zoneType) continue;
+            if (freshOnly && z.freshnessState !== 'fresh') continue;
+            const distPts = +(cmp - z.proximal).toFixed(2);
+            const distPct = cmp > 0 ? +((Math.abs(cmp - z.proximal) / cmp) * 100).toFixed(2) : 0;
+            if (distPct > maxDistance) continue;
+            if (minScore > 0 && z.score < minScore) continue;
+            if (minDecisionScore > 0 && z.decisionScore < minDecisionScore) continue;
+
+            // Evaluate Purpose HTF alignment & reaction
+            const sameHtf = htfZones.find(hz => hz.type === z.type && Math.max(hz.bottom, z.bottom) <= Math.min(hz.top, z.top));
+            const oppHtf = htfZones.find(hz => hz.type !== z.type && Math.max(hz.bottom, z.bottom) <= Math.min(hz.top, z.top));
+            const curveGood = z.locationOnCurve && (
+              (z.type === 'demand' && (z.locationOnCurve.zone === 'Low' || z.locationOnCurve.zone === 'Very Low')) ||
+              (z.type === 'supply' && (z.locationOnCurve.zone === 'High' || z.locationOnCurve.zone === 'Very High'))
+            );
+            const htfVerdict = oppHtf ? 'conflict' : (sameHtf || curveGood) ? 'aligned' : 'neutral';
+            if (contextMode === 'aligned_only' && htfVerdict !== 'aligned') continue;
+
+            const htfVerdictLabel = htfVerdict === 'aligned'
+              ? `Aligned (${mtf.purpose} ${htfTf})`
+              : htfVerdict === 'conflict'
+                ? `Conflict (${htfTf} opposing)`
+                : `Neutral (${mtf.purpose})`;
+
+            const infSec = inferSector(inst.symbol, inst.name);
+            rbRows.push({
+              symbol: inst.symbol,
+              name: inst.name || inst.symbol,
+              sector: inst.sector || infSec.sector,
+              industry: inst.industry || infSec.industry,
+              instrumentKey: inst.upstoxInstrumentKey || null,
+              timeframe: tfScan,
+              zoneType: z.type,
+              side: z.type === 'demand' ? 'long' : 'short',
+              proximity: distPct <= 3 ? 'near' : 'watch',
+              currentPrice: cmp,
+              cmp,
+              distance: distPts,
+              distancePercent: distPct,
+              proximal: z.proximal,
+              distal: z.distal,
+              zoneTop: z.top,
+              zoneBottom: z.bottom,
+              entry: z.entry,
+              stop: z.stopLoss,
+              stopLoss: z.stopLoss,
+              target: z.target,
+              riskReward: z.rr,
+              score: z.score,
+              decisionScore: z.decisionScore,
+              quality: z.quality,
+              pattern: z.pattern,
+              strength: z.strength,
+              tradeScore: z.tradeScore,
+              entryType: z.entryType,
+              locationOnCurve: z.locationOnCurve,
+              mtfConfig: mtf,
+              htfVerdict,
+              htfVerdictLabel,
+              htfReactionTimeframe: htfTf,
+              htfReactionStatus: sameHtf ? 'active' : 'clear',
+              baseCount: z.baseCount,
+              freshnessState: z.freshnessState,
+              touchCount: z.testCount,
+              startTime: z.startTime,
+              legOutTime: z.legOutTime,
+              detectorVersion: 'rulebook',
+              algorithmVersion: 'zone-rulebook-v1',
+              dataQuality: liveCmp != null ? 'upstox_live' : 'rulebook_live',
+              priceSource: liveCmp != null ? 'upstox_live' : 'snapshot'
+            });
+          }
+        }
+
+        if (contextMode === 'rank') {
+          rbRows.sort((a, b) => {
+            const ra = a.htfVerdict === 'aligned' ? 0 : a.htfVerdict === 'neutral' ? 1 : 2;
+            const rb = b.htfVerdict === 'aligned' ? 0 : b.htfVerdict === 'neutral' ? 1 : 2;
+            return (ra - rb) || (a.distancePercent - b.distancePercent) || (b.tradeScore.total - a.tradeScore.total);
+          });
+        } else {
+          rbRows.sort((a, b) => (a.distancePercent - b.distancePercent) || (b.tradeScore.total - a.tradeScore.total));
+        }
+
+        const capped = rbRows.slice(0, 250);
+        const payload = {
+          updatedAt: new Date().toISOString(),
+          error: null,
+          symbolsChecked: scanPool.length,
+          symbolsWithHistory: withHistoryCount,
+          timeframe: tfScan,
+          universe,
+          reportStatus: 'ready',
+          isLive: liveQuote.source === 'upstox_live',
+          zoneType,
+          purpose,
+          contextMode,
+          detectorVersion: 'rulebook',
+          zoneCount: capped.length,
+          priceSource: liveQuote.source,
+          syncedAt: new Date().toISOString(),
+          rows: capped
+        };
+        rulebookReportCache.set(rbCacheKey, { at: Date.now(), payload });
+        return sendJson(res, 200, payload);
+      }
 
       // Collect rows based on zoneType
       let rawRows = [];
@@ -800,6 +1115,49 @@ const server = http.createServer(async (req, res) => {
           algorithmVersion: 'dz-v3-canonical-6',
           markingBasis: r.markingBasis === 'normal-base' ? 'canonical-body' : r.markingBasis
         }));
+      } else if (detectorVersion === 'rulebook' && globalThis.ZoneRules) {
+        const ZR = globalThis.ZoneRules;
+        const mtf = ZR.mtfConfig(purpose);
+        enrichedRows = enrichedRows.map(r => {
+          const isDemand = (r.zoneType || r.side) === 'demand' || r.side === 'long';
+          const cmpVal = r.currentPrice != null ? r.currentPrice : (r.cmp || 0);
+          const prox = r.proximal != null ? r.proximal : (isDemand ? r.zoneTop : r.zoneBottom);
+          const opp = Array.isArray(r.oppositeZones) && r.oppositeZones[0] ? r.oppositeZones[0] : null;
+          const oppProx = opp ? (isDemand ? (opp.zoneBottom ?? opp.proximal) : (opp.zoneTop ?? opp.proximal)) : null;
+          const demandProx = isDemand ? prox : oppProx;
+          const supplyProx = isDemand ? oppProx : prox;
+          const trend = r.trendState && r.trendState.toLowerCase().includes('up') ? 'uptrend'
+            : r.trendState && r.trendState.toLowerCase().includes('down') ? 'downtrend' : 'sideways';
+          const curve = ZR.locationOnCurve(cmpVal, demandProx, supplyProx, trend);
+          const ts = ZR.scoreZone({
+            testCount: r.touchCount != null ? r.touchCount : (r.freshnessState === 'fresh' ? 0 : 1),
+            legOutCount: r.legOutCount || (r.score >= 85 ? 2 : 1),
+            hasGapOut: !!r.hasGapOut,
+            baseCount: r.baseCount != null ? r.baseCount : 2,
+            sectorAligned: r.htfVerdict === 'aligned' || r.htfEffectiveAlignment === 'aligned',
+            ema20Supports: !!(r.movingAverages?.ema20 || (r.movingAverages?.ema100?.position === 'above')),
+            maCrossoverOrTravelling: !!(r.movingAverages?.ema100 && r.movingAverages?.ema200),
+            isDaily: timeframe === '1d'
+          });
+          const ent = ZR.entryType({
+            type: isDemand ? 'demand' : 'supply',
+            proximal: prox,
+            distal: r.distal != null ? r.distal : (isDemand ? r.zoneBottom : r.zoneTop),
+            baseCount: r.baseCount != null ? r.baseCount : 2,
+            tradeScore: ts
+          });
+          return {
+            ...r,
+            detectorVersion: 'rulebook',
+            algorithmVersion: 'zone-rulebook-v1',
+            pattern: r.pattern || (isDemand ? 'DBR' : 'RBD'),
+            strength: r.strength || ZR.zoneStrength(r.legOutCount || (r.score >= 85 ? 2 : 1), !!r.hasGapOut),
+            tradeScore: ts,
+            entryType: ent,
+            locationOnCurve: curve,
+            mtfConfig: mtf
+          };
+        });
       }
 
       // Timeframe adaptation & filtering
@@ -948,6 +1306,122 @@ const server = http.createServer(async (req, res) => {
       const isBuild = parsedUrl.searchParams.get('build') === 'true';
       const q = (parsedUrl.searchParams.get('q') || parsedUrl.searchParams.get('query') || '').trim().toLowerCase();
 
+      // Genuine Rulebook MTF Confluence Scan across real NSE candle files
+      if (detectorVersion === 'rulebook' && globalThis.ZoneRules) {
+        const ZR = globalThis.ZoneRules;
+        const mtf = ZR.mtfConfig(purpose === 'all' ? 'MIT' : purpose);
+        const htfTf = ['1M', '1w', '1d'].includes(mtf.htf) ? mtf.htf : '1w';
+        const ltfTf = ['1M', '1w', '1d'].includes(mtf.ltf) ? mtf.ltf : '1d';
+
+        const allInsts = (instrumentsData.instruments || []).filter(i => i.instrumentType === 'EQ' || i.segment === 'NSE_EQ');
+        let scanPool = allInsts;
+        const u = (universe || 'all').toLowerCase();
+        if (u === 'nifty50') scanPool = allInsts.slice(0, 50);
+        else if (u === 'nifty100') scanPool = allInsts.slice(0, 100);
+        else if (u === 'nifty500') scanPool = allInsts.slice(0, 497);
+        if (q) {
+          scanPool = scanPool.filter(i => (i.symbol || '').toLowerCase().includes(q) || (i.name || '').toLowerCase().includes(q));
+        }
+
+        let confRows = [];
+        let withHistoryCount = 0;
+        for (const inst of scanPool) {
+          const stored = readStored(inst.symbol);
+          const daily = stored?.candles;
+          if (!daily || daily.length < 30) continue;
+          withHistoryCount += 1;
+
+          const htfCandles = (aggregateDaily(daily, htfTf) || []).slice(-120);
+          const ltfCandles = (aggregateDaily(daily, ltfTf) || []).slice(-180);
+          if (htfCandles.length < 6 || ltfCandles.length < 10) continue;
+
+          const cmp = ltfCandles[ltfCandles.length - 1].close;
+          const htfZones = ZR.detectZonesRulebook(htfCandles, htfTf, { purpose });
+          const ltfZones = ZR.detectZonesRulebook(ltfCandles, ltfTf, { purpose });
+
+          for (const lz of ltfZones) {
+            if (zoneType !== 'all' && lz.type !== zoneType) continue;
+            if (freshOnly && lz.freshnessState !== 'fresh') continue;
+            if (minLtfScore > 0 && lz.score < minLtfScore) continue;
+            const ltfDist = cmp > 0 ? +((Math.abs(cmp - lz.proximal) / cmp) * 100).toFixed(2) : 0;
+            if (ltfDist > maxDistance) continue;
+
+            for (const hz of htfZones) {
+              if (hz.type !== lz.type) continue;
+              if (minHtfScore > 0 && hz.score < minHtfScore) continue;
+
+              const ovLow = Math.max(lz.bottom, hz.bottom);
+              const ovHigh = Math.min(lz.top, hz.top);
+              if (ovHigh <= ovLow) continue;
+
+              const ovSpan = ovHigh - ovLow;
+              const ltfSpan = Math.max(1e-6, lz.top - lz.bottom);
+              const htfSpan = Math.max(1e-6, hz.top - hz.bottom);
+              const ovLtfPct = +Math.min(100, (ovSpan / ltfSpan) * 100).toFixed(1);
+              const ovHtfPct = +Math.min(100, (ovSpan / htfSpan) * 100).toFixed(1);
+              if (ovLtfPct < minOverlap) continue;
+
+              const coinc = ovLtfPct >= 90 ? 'full' : 'partial';
+              if (coincidence !== 'all' && coinc !== coincidence) continue;
+
+              const decScore = +Math.min(100, (lz.decisionScore * 0.7 + hz.decisionScore * 0.3)).toFixed(1);
+              if (minDecisionScore > 0 && decScore < minDecisionScore) continue;
+
+              confRows.push({
+                symbol: inst.symbol,
+                name: inst.name || inst.symbol,
+                sector: inst.sector || 'Diversified',
+                zoneType: lz.type,
+                side: lz.type === 'demand' ? 'long' : 'short',
+                coincidence: coinc,
+                purpose: mtf.purpose,
+                purposeLabel: mtf.label,
+                htf: htfTf,
+                itf: mtf.itf,
+                ltf: ltfTf,
+                mtfConfig: mtf,
+                htfZoneBottom: hz.bottom,
+                htfZoneTop: hz.top,
+                htfScore: hz.score,
+                htfStartTime: hz.startTime,
+                htfLegOutTime: hz.legOutTime,
+                ltfZoneBottom: lz.bottom,
+                ltfZoneTop: lz.top,
+                ltfScore: lz.score,
+                ltfStartTime: lz.startTime,
+                ltfLegOutTime: lz.legOutTime,
+                ltfDistancePercent: ltfDist,
+                htfDistancePercent: cmp > 0 ? +((Math.abs(cmp - hz.proximal) / cmp) * 100).toFixed(2) : 0,
+                overlapPercentOfLtf: ovLtfPct,
+                overlapPercentOfHtf: ovHtfPct,
+                decisionScore: decScore,
+                tradeScore: lz.tradeScore,
+                riskReward: lz.rr,
+                currentPrice: cmp,
+                cmp,
+                freshnessState: lz.freshnessState,
+                detectorVersion: 'rulebook',
+                algorithmVersion: 'zone-rulebook-v1'
+              });
+            }
+          }
+        }
+
+        confRows.sort((a, b) => (a.ltfDistancePercent - b.ltfDistancePercent) || (b.decisionScore - a.decisionScore));
+        const cappedConf = confRows.slice(0, 200);
+        return sendJson(res, 200, {
+          updatedAt: new Date().toISOString(),
+          error: null,
+          symbolsChecked: scanPool.length,
+          symbolsWithHistory: withHistoryCount,
+          purpose,
+          zoneType,
+          detectorVersion: 'rulebook',
+          rowCount: cappedConf.length,
+          rows: cappedConf
+        });
+      }
+
       const purposePresetMap = {
         MIT: { label: 'Monthly Income Trade', htf: ['1M'], itf: '1w', ltf: ['1d'], htfTf: '1M', itfTf: '1w', ltfTf: '1d' },
         WIT: { label: 'Weekly Income Trade', htf: ['1w'], itf: '1d', ltf: ['75m'], htfTf: '1w', itfTf: '1d', ltfTf: '75m' },
@@ -1008,6 +1482,27 @@ const server = http.createServer(async (req, res) => {
           detectorVersion: 'v3',
           algorithmVersion: 'dz-v3-canonical-6'
         }));
+      } else if (detectorVersion === 'rulebook' && globalThis.ZoneRules) {
+        const ZR = globalThis.ZoneRules;
+        const mtf = ZR.mtfConfig(purpose === 'all' ? 'MIT' : purpose);
+        rows = rows.map(r => {
+          const isDemand = (r.zoneType || r.side) === 'demand' || r.side === 'long';
+          const ts = ZR.scoreZone({
+            testCount: r.freshnessState === 'fresh' ? 0 : 1,
+            legOutCount: (r.ltfScore || 0) >= 85 ? 2 : 1,
+            baseCount: r.baseCount != null ? r.baseCount : 2,
+            sectorAligned: (r.contextAlignment || r.htfEffectiveAlignment) === 'aligned',
+            ema20Supports: true,
+            isDaily: mtf.ltf === '1d'
+          });
+          return {
+            ...r,
+            detectorVersion: 'rulebook',
+            algorithmVersion: 'zone-rulebook-v1',
+            mtfConfig: ZR.mtfConfig(r.purpose || (purpose === 'all' ? 'MIT' : purpose)),
+            tradeScore: ts
+          };
+        });
       }
 
       // Purpose stack filtering
